@@ -65,15 +65,39 @@ curl -X POST "https://anki-ai-proxy.abc123sm.workers.dev" \
 
 ## 部署示例.js
 ```js
+// 支持通过 chat_template_kwargs 关闭思考的模型
+const NO_THINK_TEMPLATE_MODELS = new Set([
+  "@cf/google/gemma-4-26b-a4b-it",
+]);
+
+// 支持通过 reasoning_effort 关闭思考的模型（需 Workers Paid 或预充 AI Gateway 额度）
+const REASONING_EFFORT_MODELS = new Set([
+  "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+]);
+
 export default {
   async fetch(request, env) {
+    // 处理 CORS 预检请求
+    if (request.method === "OPTIONS") {
+      return new Response(null, {
+        headers: {
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Allow-Methods": "POST, OPTIONS",
+          "Access-Control-Allow-Headers": "Content-Type, Authorization",
+        },
+      });
+    }
+
     // 只允许 POST
     if (request.method !== "POST") {
       return new Response("Method Not Allowed", { status: 405 });
     }
 
-    // Bearer Token 验证
-    const EXPECTED_TOKEN = "Bearer abc123sm";
+    // Bearer Token 验证（推荐在 CF Worker 设置 -> 变量与机密 中配置 AUTH_TOKEN，或直接修改下方默认值）
+    const rawToken = env.AUTH_TOKEN || "Bearer abc123sm";
+    const EXPECTED_TOKEN = rawToken.startsWith("Bearer ")
+      ? rawToken
+      : `Bearer ${rawToken}`;
 
     const auth = request.headers.get("Authorization");
     if (!auth || auth !== EXPECTED_TOKEN) {
@@ -92,97 +116,100 @@ export default {
       return new Response("Missing messages", { status: 400 });
     }
 
-    const model = body.model || "@cf/ibm-granite/granite-4.0-h-micro";
+    // 默认使用免费层综合体验最好的 Gemma 4
+    const model = body.model || "@cf/google/gemma-4-26b-a4b-it";
 
     try {
-      // 调用AI模型
-      const result = await env.AI.run(model, { messages });
-      
-      // 调试：打印返回结果
+      // 组装调用参数（Anki 插件目前仅支持非流式响应）
+      const aiParams = {
+        messages,
+        stream: false,
+      };
+
+      // 按模型关闭思考模式，确保 Anki 复习时秒出结果
+      if (NO_THINK_TEMPLATE_MODELS.has(model)) {
+        aiParams.chat_template_kwargs = { enable_thinking: false };
+        aiParams.max_completion_tokens =
+          body.max_completion_tokens ?? body.max_tokens ?? 1024;
+      } else if (REASONING_EFFORT_MODELS.has(model)) {
+        aiParams.reasoning_effort = body.reasoning_effort ?? "none";
+        aiParams.max_completion_tokens =
+          body.max_completion_tokens ?? body.max_tokens ?? 1024;
+      }
+
+      // 调用 AI 模型
+      const result = await env.AI.run(model, aiParams);
+
+      // 调试日志
       console.log("使用模型:", model);
-      console.log("AI返回结果:", JSON.stringify(result));
-      
-      // 根据不同的模型返回格式，提取回复内容
-      let replyContent;
-      
-      // ========== 模型1: @cf/ibm-granite/granite-4.0-h-micro ==========
-      if (model === "@cf/ibm-granite/granite-4.0-h-micro") {
-        // 处理IBM Granite模型的复杂嵌套格式
-        if (result.choices && result.choices.length > 0) {
-          if (result.choices[0].message && result.choices[0].message.content) {
-            const content = result.choices[0].message.content;
-            // 如果content是字符串，直接使用
-            if (typeof content === 'string') {
-              replyContent = content;
-            } 
-            // 如果content是对象，尝试进一步提取
-            else if (typeof content === 'object' && content.choices) {
-              replyContent = content.choices[0]?.message?.content || JSON.stringify(content);
-            }
-          }
+
+      // 提取回复内容（兼容 OpenAI 格式、IBM Granite 嵌套格式与 CF 旧版 response 格式）
+      let replyContent = "";
+
+      if (result?.choices && result.choices.length > 0) {
+        const message = result.choices[0]?.message;
+        const content = message?.content;
+
+        if (typeof content === "string") {
+          replyContent = content;
+        } else if (content && typeof content === "object" && content.choices) {
+          // 兼容 IBM Granite 等模型的嵌套结构
+          replyContent =
+            content.choices[0]?.message?.content || JSON.stringify(content);
+        } else if (message?.reasoning_content || message?.reasoning) {
+          // 兜底：若模型因思考耗尽 token 导致正文为空
+          replyContent =
+            result.choices[0]?.finish_reason === "length"
+              ? "模型思考过程超出最大输出限制，请关闭思考模式或调大 max_completion_tokens"
+              : (message.reasoning_content || message.reasoning);
         }
-        // 方法2: 如果返回的是简单response字段
-        else if (result.response) {
-          replyContent = result.response;
-        }
-        // 方法3: 其他格式，直接转换为字符串
-        else {
-          replyContent = typeof result === 'string' ? result : JSON.stringify(result);
-        }
+      } else if (typeof result?.response === "string") {
+        replyContent = result.response;
+      } else {
+        replyContent =
+          typeof result === "string" ? result : JSON.stringify(result);
       }
-      // ========== 模型2: @cf/meta/llama-3.2-1b-instruct ==========
-      else if (model === "@cf/meta/llama-3.2-1b-instruct") {
-        // 处理Llama模型的简单格式
-        if (result.response) {
-          replyContent = result.response;
-        } 
-        // 如果返回的是标准OpenAI格式
-        else if (result.choices && result.choices.length > 0) {
-          const message = result.choices[0].message;
-          if (message && message.content) {
-            replyContent = message.content;
-          }
+
+      // 统一清理可能残留的 <think>...</think> 标签，防止污染 Anki 卡片字段
+      replyContent = (replyContent || "")
+        .replace(/<think>[\s\S]*?<\/think>/gi, "")
+        .trim();
+
+      // 返回标准 OpenAI 格式
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                role: "assistant",
+                content: replyContent || "AI未返回有效回复",
+              },
+            },
+          ],
+        }),
+        {
+          headers: {
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": "*",
+          },
         }
-        // 其他情况
-        else {
-          replyContent = typeof result === 'string' ? result : JSON.stringify(result);
-        }
-      }
-      // ========== 其他模型（通用处理） ==========
-      else {
-        // 通用处理逻辑
-        if (result.response) {
-          replyContent = result.response;
-        } else if (result.choices && result.choices.length > 0) {
-          const message = result.choices[0].message;
-          if (message && message.content) {
-            replyContent = message.content;
-          }
-        } else {
-          replyContent = typeof result === 'string' ? result : JSON.stringify(result);
-        }
-      }
-      
-      // 返回标准的OpenAI格式
-      return new Response(JSON.stringify({
-        choices: [{
-          message: {
-            role: "assistant",
-            content: replyContent || "AI未返回有效回复"
-          }
-        }]
-      }), {
-        headers: {
-          "Content-Type": "application/json",
-          "Access-Control-Allow-Origin": "*"
-        },
-      });
+      );
     } catch (error) {
-      console.error("AI调用失败:", error);
-      return new Response(JSON.stringify({
-        error: "AI模型调用失败",
-        details: error.message
-      }), { status: 500 });
+      const errMsg = error?.message || String(error);
+      console.error("AI调用失败:", errMsg);
+      return new Response(
+        JSON.stringify({
+          error: "AI模型调用失败",
+          details: errMsg,
+        }),
+        {
+          status: 500,
+          headers: {
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": "*",
+          },
+        }
+      );
     }
   },
 };
@@ -282,46 +309,68 @@ function copyReading(button) {
 <img alt="反代API" src="https://github.com/abc123sm/anki_CF_aitiwen/raw/main/pic/2.png" />
 
 ## 模型
-### CF 模型价格
-每天有免费0.11美元额度，反正对我来说是够够的  
-1. worker AI model页面
-2. [CF的文档](https://developers.cloudflare.com/workers-ai/platform/pricing/)
 
-### 模型个人使用体验
-#### 便宜
-`@cf/ibm-granite/granite-4.0-h-micro`
-最便宜，但有些时候给英文 $0.017
+### CF 模型价格与免费额度说明
 
-`@cf/meta/llama-3.2-1b-instruct`
-也挺便宜，但有些时候给英文，幻觉还多 $0.027
+Cloudflare Workers AI 每天提供 **10,000 Neurons 免费额度**（约合 $0.11/天，UTC 00:00 重置），对于个人刷 Anki 来说一般完全够用。
 
-`@cf/meta/llama-3.2-3b-instruct`
-我目前感觉很不错的，推荐 $0.051
+- [Workers AI 模型列表](https://developers.cloudflare.com/workers-ai/models/)
+- [Workers AI 官方定价与 Neurons 换算](https://developers.cloudflare.com/workers-ai/platform/pricing/)
 
-`@cf/meta/llama-3.1-8b-instruct-fast`
-`@cf/meta/llama-3.1-8b-instruct-fp8-fast`
-8b还会天天爆英文…… $0.045
+> **注意**：Cloudflare 将部分最新前沿大模型设为 **Workers Paid 套餐（或预充 AI Gateway 额度）专属**，纯免费账号调用会直接报错（错误码 `5035`）。免费用户请优先从下方「免费可用」的模型中选择。
 
-`@cf/meta/llama-2-7b-chat-fp16`
-不是，怎么meta的这么喜欢爆英文 $0.56 per M input tokens
+---
 
-`@cf/qwen/qwen3-30b-a3b-fp8`
-喜欢给一堆文法解释，我是文法无用主义者，而且我prompt明明有**避免使用语法术语**这句话，他却无视了 $0.051
+### 模型个人使用体验（免费层可用）
 
-#### 推荐
-`@cf/meta/llama-3.3-70b-instruct-fp8-fast`
-挺好用 $0.293
+> 下方「每日免费约可刷」按携带 6 轮对话提示（约 1,500 输入 token + 300 输出 token）粗略估算。
 
-`@cf/google/gemma-3-12b-it`
-挺好用 $0.345
+#### 🌟 首选推荐（综合最佳）
 
+- **`@cf/google/gemma-4-26b-a4b-it`**（**目前最推荐**）
+  - 价格：输入 $0.10 / 输出 $0.30 per M tokens（9,091 / 27,273 Neurons）
+  - 每日免费约可刷：**400+ 张**
+  - 体验：效果好、速度快、多语言与格式遵循能力强，默认不开启思考，配合新版 `worker.js` 直接秒出注释，性价比最高。
 
+#### 👍 稳定好用（经典推荐）
 
-#### 千万不要用  
-速度好慢，结果乱给，不要用推理模型，不适合咱们场景  
-`@cf/deepseek-ai/deepseek-r1-distill-qwen-32b`  
-`@cf/mistral/mistral-7b-instruct-v0.1`
+- **`@cf/google/gemma-3-12b-it`**
+  - 价格：输入 $0.345 / 输出 $0.556 per M tokens（每日免费约 160 张）
+  - 体验：挺好用，稳定不爆英文，天生无思考模式干扰。
+- **`@cf/meta/llama-3.3-70b-instruct-fp8-fast`**
+  - 价格：输入 $0.293 / 输出 $2.253 per M tokens（每日免费约 95 张）
+  - 体验：70B 参数理解很稳，但输出偏贵，适合每天刷卡量在 100 张以内。
 
+#### 💰 便宜 / 超大刷卡量
+
+- **`@cf/meta/llama-3.2-3b-instruct`**：便宜档里表现不错的，推荐（输入 $0.051 / 输出 $0.335，每日约 600 张）
+- **`@cf/ibm-granite/granite-4.0-h-micro`**：最便宜，但有些时候会给英文（输入 $0.017 / 输出 $0.112）
+- **`@cf/meta/llama-3.2-1b-instruct`**：挺便宜，但有时给英文，幻觉也多（输入 $0.027 / 输出 $0.201）
+- **`@cf/meta/llama-3.1-8b-instruct-fp8-fast`**：容易天天爆英文……（输入 $0.045 / 输出 $0.384）
+- **`@cf/meta/llama-2-7b-chat-fp16`**：贵还喜欢爆英文，不建议（输入 $0.556 / 输出 $6.667）
+
+---
+
+### 🚫 避坑清单（千万不要用 / 不可用）
+
+#### 1. 推理模型 / 极易超时（不适合 Anki 快速复习场景）
+
+- **`@cf/zai-org/glm-4.7-flash`**：原生强思考模型，多轮上下文下极易卡超 60 秒超时，体验极差。
+- **`@cf/deepseek-ai/deepseek-r1-distill-qwen-32b`**：速度很慢、输出极耗额度、结果乱给。
+- **`@cf/qwen/qwq-32b`**：同上，纯推理模型太慢。
+- **`@cf/mistral/mistral-7b-instruct-v0.1`**：老旧小模型，效果差。
+
+#### 2. 官方已弃用
+
+- **`@cf/qwen/qwen3-30b-a3b-fp8`**：官方已于 2026-11-20 标记弃用（而且此前就爱给一堆文法解释，经常无视「避免使用语法术语」的要求）。
+
+#### 3. 免费账号无法调用（需 Workers Paid 套餐）
+
+以下前沿模型在纯 Workers Free 账号下调用会直接返回 500（CF 内部错误码 `5035`），如已开通 Workers Paid 计划可自行尝试：
+
+- `@cf/deepseek-ai/deepseek-v4.1-flash-1017`（及 `deepseek-v4` 系列；新版 `worker.js` 已内置 `reasoning_effort: "none"` 关思考适配）
+- `@cf/zai-org/glm-5.2` / `@cf/zai-org/glm-5.3` / `@cf/zai-org/glm-5.3-flash`
+- `@cf/moonshotai/kimi-k2.6` / `@cf/moonshotai/kimi-k2.7-code`
 
 ## 问题反馈
 
@@ -329,4 +378,4 @@ function copyReading(button) {
 或者 [这个TG频道](https://t.me/Subs2srs/179)。
 
 ## 更新
-
+2026/12/02 修改了worker.js与模型推荐，插件主代码没动
